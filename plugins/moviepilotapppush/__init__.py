@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import secrets
+import threading
 import time
 from datetime import datetime
 from enum import Enum
@@ -94,6 +95,17 @@ def _append_history(history: Any, entry: dict, limit: int = 20) -> list:
     items = [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
     items.insert(0, entry)
     return items[:limit]
+
+
+def _trim_receipts(cache: dict, limit: int | None = None) -> dict:
+    """回执缓存只留最近 limit 条，避免插件数据越滚越大。
+
+    默认值在调用时取 RECEIPT_CACHE_LIMIT（常量定义在本函数之后，不能写在默认参数里）。
+    """
+    size = RECEIPT_CACHE_LIMIT if limit is None else limit
+    items = [(key, value) for key, value in cache.items() if isinstance(value, dict)]
+    items.sort(key=lambda pair: int(pair[1].get("at") or 0), reverse=True)
+    return {key: value for key, value in items[:size]}
 
 
 INSTALL_IDENTITY_KEY = "install_identity"
@@ -275,6 +287,11 @@ HUAWEI_SUCCESS_CODE = "80000000"
 # 内置中转：所有推送统一走这里，用户无需配置渠道与服务端凭据
 GATEWAY_BASE_URL = "https://push.hahp.cn"
 GATEWAY_MESSAGES_URL = GATEWAY_BASE_URL + "/v1/messages/"
+# 历史消息里的送达回执：批量查本站点自己发出去的消息，网关按 install 隔离
+GATEWAY_MESSAGES_STATUS_URL = GATEWAY_BASE_URL + "/v1/messages/status/"
+RECEIPTS_KEY = "push_receipts"
+RECEIPT_CACHE_LIMIT = 60
+RECEIPT_REFRESH_DELAYS = (4, 16, 45)
 MAX_EXTRAS_TITLE_LENGTH = 120
 MAX_EXTRAS_TEXT_LENGTH = 300
 MAX_HUAWEI_BODY_LENGTH = 1000
@@ -489,7 +506,7 @@ class MoviePilotAppPush(_PluginBase):
     # 插件图标
     plugin_icon = "MoviePilotAppPush.png"
     # 插件版本
-    plugin_version = "0.1.22"
+    plugin_version = "0.1.23"
     # 插件作者
     plugin_author = "hahmyy"
     # 作者主页
@@ -613,10 +630,12 @@ class MoviePilotAppPush(_PluginBase):
         title = self._test_title or self.TEST_TITLE
         text = self._test_text or self.TEST_TEXT
         extras = _build_extras({}, title, text)
-        ok, message = self._push(title, text, extras=extras)
+        msg_ids: List[str] = []
+        ok, message = self._push(title, text, extras=extras, collect=msg_ids)
         self._record_event(
-            "测试", title, text, {"code": 0 if ok else 1, "msg": message}, True
+            "测试", title, text, {"code": 0 if ok else 1, "msg": message}, True, msg_ids
         )
+        self._schedule_receipt_refresh(msg_ids)
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """配置页只留开关、消息类型与测试内容：推送统一走华为官方推送。"""
@@ -1118,8 +1137,124 @@ class MoviePilotAppPush(_PluginBase):
             ],
         }
 
-    @staticmethod
-    def _history_lines(history: list) -> list:
+    # ------------------------------------------------------------------ #
+    # 送达回执：只查本站点自己发出去的消息（网关按 install_id 隔离）
+    # ------------------------------------------------------------------ #
+    def _receipt_cache(self) -> dict:
+        data = self._read_data(RECEIPTS_KEY)
+        return data if isinstance(data, dict) else {}
+
+    def _schedule_receipt_refresh(self, msg_ids: List[str]) -> None:
+        """推送刚发出时预约几次回执查询（V2 是同步宿主，用守护线程等回执）。"""
+        ids = [mid for mid in (msg_ids or []) if mid]
+        if not ids:
+            return
+        try:
+            thread = threading.Thread(target=self._refresh_receipts_later, args=(ids,), daemon=True)
+            thread.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("MoviePilotAppPush 启动回执查询失败: {}".format(exc))
+
+    def _refresh_receipts_later(self, ids: List[str]) -> None:
+        for delay in RECEIPT_REFRESH_DELAYS:
+            time.sleep(delay)
+            try:
+                if self._refresh_receipts(ids):
+                    return
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("MoviePilotAppPush 查询回执失败: {}".format(exc))
+
+    def _refresh_receipts(self, ids: List[str]) -> bool:
+        """拉一次批量状态并写进本地缓存；返回是否已全部到终态。"""
+        items = self._fetch_receipts(ids)
+        if items is None:
+            return False
+        cache = self._receipt_cache()
+        pending = 0
+        for mid in ids:
+            item = items.get(mid)
+            if not isinstance(item, dict):
+                continue
+            status = _coerce_str(item.get("status"))
+            cache[mid] = {
+                "status": status,
+                "label": _coerce_str(item.get("label")),
+                "receipt_code": int(item.get("receipt_code") or -1),
+                "level": _coerce_str(item.get("level")),
+                "at": int(time.time()),
+            }
+            if status in ("queued", "sent"):
+                pending += 1
+        self._write_data(RECEIPTS_KEY, _trim_receipts(cache))
+        return pending == 0
+
+    def _fetch_receipts(self, ids: List[str]) -> Optional[dict]:
+        if not self._install_secret or not self._install_id:
+            return None
+        payload = {"install_id": self._install_id, "ids": list(ids)[:50]}
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer {}".format(self._install_secret),
+            "X-Install-Id": self._install_id,
+        }
+        try:
+            response = RequestUtils(**_push_http_options()).post(
+                GATEWAY_MESSAGES_STATUS_URL, json=payload, headers=headers
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("MoviePilotAppPush 回执接口异常: {}".format(exc))
+            return None
+        if response is None:
+            return None
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001
+            return None
+        items = body.get("items") if isinstance(body, dict) else None
+        return items if isinstance(items, dict) else None
+
+    def _receipt_suffix(self, item: dict) -> str:
+        """把一条历史消息的多台设备回执合成一句话：已送达 2/2 / 送达 1/2 · 失败 1。"""
+        ids = item.get("msg_ids")
+        if not isinstance(ids, list) or not ids:
+            return ""
+        cache = self._receipt_cache()
+        ids = [mid for mid in ids if _coerce_str(mid)]
+        total = len(ids)
+        if total == 0:
+            return ""
+        done = 0
+        bad = 0
+        labels = []
+        for mid in ids:
+            one = cache.get(_coerce_str(mid))
+            if not isinstance(one, dict):
+                labels.append("")
+                continue
+            label = _coerce_str(one.get("label"))
+            labels.append(label)
+            status = _coerce_str(one.get("status"))
+            try:
+                rcode = int(one.get("receipt_code"))
+            except (TypeError, ValueError):
+                rcode = -1
+            if rcode == 0 or status == "delivered":
+                done += 1
+            elif rcode > 0 or status in ("failed", "expired"):
+                bad += 1
+        known = [label for label in labels if label]
+        # 全部设备同一个回执码时直接显示它的含义（已送达 / 用户关闭通知 / Token 无效…）
+        if len(known) == total and len(set(known)) == 1:
+            return " · {}".format(known[0]) if total == 1 else " · {}（{} 台）".format(known[0], total)
+        if not known:
+            return " · 待回执"
+        if done == total:
+            return " · 已送达 {}/{}".format(done, total)
+        if bad == total:
+            return " · 全部未送达（{}）".format(total)
+        return " · 送达 {}/{}".format(done, total)
+
+    def _history_lines(self, history: list) -> list:
         if not history:
             return ["暂无历史消息"]
         lines = []
@@ -1127,13 +1262,14 @@ class MoviePilotAppPush(_PluginBase):
             if not isinstance(item, dict):
                 continue
             lines.append(
-                "[{}] {} · {} · {} · {}：{}".format(
+                "[{}] {} · {} · {} · {}：{}{}".format(
                     item.get("time") or "-",
                     "华为" if item.get("channel") == "huawei" else "官方推送",
                     item.get("kind") or "推送",
                     "成功" if item.get("ok") else "失败",
                     _truncate(item.get("title") or "-", 20),
                     _truncate(item.get("summary") or item.get("message") or "-", 60),
+                    self._receipt_suffix(item),
                 )
             )
         return lines or ["暂无历史消息"]
@@ -1505,8 +1641,16 @@ class MoviePilotAppPush(_PluginBase):
                     data[key] = stored[key]
         return data
 
-    def _record_event(self, kind: str, title: str, text: str, result: dict, attempted: bool) -> None:
-        """记录一次测试或通知推送，更新统计与历史。"""
+    def _record_event(
+        self,
+        kind: str,
+        title: str,
+        text: str,
+        result: dict,
+        attempted: bool,
+        msg_ids: Optional[List[str]] = None,
+    ) -> None:
+        """记录一次测试或通知推送，更新统计与历史（带上网关分配的消息 ID）。"""
         stats = self._load_stats()
         now = _now_str()
         success = int(result.get("code") or 0) == 0
@@ -1536,6 +1680,8 @@ class MoviePilotAppPush(_PluginBase):
                 "summary": _truncate(text, 80),
                 "ok": success,
                 "message": _truncate(result.get("msg"), 120),
+                # 网关消息 ID：历史消息据此拉送达回执
+                "msg_ids": list(msg_ids or [])[:10],
             },
         )
         self._write_data("push_stats", stats)
@@ -1572,22 +1718,39 @@ class MoviePilotAppPush(_PluginBase):
         if type_name and self._msgtypes and type_name not in self._msgtypes:
             logger.debug("MoviePilotAppPush 消息类型 {} 未开启转发，已跳过".format(type_name))
             return
-        ok, message = self._push(title, text, extras=_build_extras(data, title, text))
+        msg_ids: List[str] = []
+        ok, message = self._push(
+            title, text, extras=_build_extras(data, title, text), collect=msg_ids
+        )
         self._record_event(
             "通知",
             title,
             text,
             {"code": 0 if ok else 1, "msg": message},
             True,
+            msg_ids,
         )
+        self._schedule_receipt_refresh(msg_ids)
 
     # ------------------------------------------------------------------ #
     # 极光推送 v3
     # ------------------------------------------------------------------ #
-    def _push(self, title: str, text: str, extras: Optional[dict] = None) -> Tuple[bool, str]:
-        """按绑定设备分发推送；内置中转优先，旧渠道按设备回退。"""
+    def _push(
+        self,
+        title: str,
+        text: str,
+        extras: Optional[dict] = None,
+        collect: Optional[List[str]] = None,
+    ) -> Tuple[bool, str]:
+        """按绑定设备分发推送；内置中转优先，旧渠道按设备回退。
+
+        collect 传入列表时会把网关分配的消息 ID 追加进去，供之后拉送达回执。
+        """
         if self._channel == "gateway":
-            return self._push_via_gateway(title, text, extras)
+            ok, message, msg_ids = self._push_via_gateway(title, text, extras)
+            if collect is not None:
+                collect.extend(msg_ids)
+            return ok, message
         devices = self._active_devices()
         if not devices:
             if not self._token:
@@ -1618,15 +1781,18 @@ class MoviePilotAppPush(_PluginBase):
 
     def _push_via_gateway(
         self, title: str, text: str, extras: Optional[dict] = None
-    ) -> Tuple[bool, str]:
-        """逐台设备提交到内置中转，保留每台设备的最近投递结果。"""
+    ) -> Tuple[bool, str, List[str]]:
+        """逐台设备提交到内置中转，保留每台设备的最近投递结果与消息 ID。"""
         devices = self._active_devices()
         if not devices:
-            return False, "没有可推送的设备：请在 App「设置 → 通知」中开启"
+            return False, "没有可推送的设备：请在 App「设置 → 通知」中开启", []
         success = 0
         details = []
+        msg_ids: List[str] = []
         for device in devices:
-            ok, message = self._push_gateway(device, title, text, extras)
+            ok, message, msg_id = self._push_gateway(device, title, text, extras)
+            if msg_id:
+                msg_ids.append(msg_id)
             self._update_device_result(device, ok, message)
             if ok:
                 success += 1
@@ -1639,18 +1805,18 @@ class MoviePilotAppPush(_PluginBase):
         self._save_devices(devices)
         summary = "；".join(details)
         if success > 0:
-            return True, "{}/{} 台成功（{}）".format(success, len(devices), summary)
-        return False, "全部失败（{}）".format(summary)
+            return True, "{}/{} 台成功（{}）".format(success, len(devices), summary), msg_ids
+        return False, "全部失败（{}）".format(summary), msg_ids
 
     def _push_gateway(
         self, device: dict, title: str, text: str, extras: Optional[dict] = None
-    ) -> Tuple[bool, str]:
-        """把一条消息交给内置中转，由中转完成华为推送。"""
+    ) -> Tuple[bool, str, str]:
+        """把一条消息交给内置中转，由中转完成华为推送。返回 (是否受理, 说明, msg_id)。"""
         token = _coerce_str(device.get("push_token"))
         if not token:
-            return False, "设备缺少 Push Token"
+            return False, "设备缺少 Push Token", ""
         if not self._install_secret:
-            return False, "站点标识未初始化，请重新保存插件配置"
+            return False, "站点标识未初始化，请重新保存插件配置", ""
         category = self._hw_category if self._hw_category != "MARKETING" else "SUBSCRIPTION"
         payload = {
             "install_id": self._install_id,
@@ -1676,9 +1842,9 @@ class MoviePilotAppPush(_PluginBase):
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("MoviePilotAppPush 中转请求异常: {}".format(exc))
-            return False, "中转请求异常: {}".format(exc)
+            return False, "中转请求异常: {}".format(exc), ""
         if response is None:
-            return False, "中转无响应（网络不可达或超时）"
+            return False, "中转无响应（网络不可达或超时）", ""
         status = int(getattr(response, "status_code", 0) or 0)
         try:
             body = response.json()
@@ -1688,11 +1854,13 @@ class MoviePilotAppPush(_PluginBase):
             body = {}
         code = body.get("code")
         message = _coerce_str(body.get("msg")) or _coerce_str(body.get("message"))
+        # 网关回的是 message_id，留着用于之后拉送达回执
+        msg_id = _coerce_str(body.get("message_id")) or _coerce_str(body.get("id"))
         if status < 400 and (code is None or str(code) in ("0", "200", "202")):
-            return True, "已受理" + ("（{}）".format(message) if message else "")
+            return True, "已受理" + ("（{}）".format(message) if message else ""), msg_id
         return False, "中转返回失败（{}）：{}".format(
             code if code is not None else status, message or "无详细信息"
-        )
+        ), msg_id
 
     def _push_target(
         self, target: str, title: str, text: str, extras: Optional[dict] = None

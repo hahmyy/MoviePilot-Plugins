@@ -66,7 +66,7 @@ V3 专用实现见 `plugins.v3/moviepilotapppush`。
   历史消息里的渠道名统一显示为「官方推送」。
 - 支持消息类型多选筛选（媒体服务器/订阅/整理入库/资源下载/站点/手动处理/其它/智能体/插件），不选则转发全部。
 - 图标：仓库根 `icons/MoviePilotAppPush.png`（V2/V3 共用），索引 `icon` 字段一致。
-- 版本：`package.json` / `package.v2.json` 内 `MoviePilotAppPush` 版本 0.1.22，与插件类 `plugin_version` 一致。
+- 版本：`package.json` / `package.v2.json` 内 `MoviePilotAppPush` 版本 0.1.23，与插件类 `plugin_version` 一致。
 
 ## 推送链路（内置中转）
 

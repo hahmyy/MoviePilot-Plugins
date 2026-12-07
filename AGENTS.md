@@ -53,6 +53,11 @@ MoviePilot 宿主代码和测试为准；V2 兼容实现以 V2 宿主 SDK 与官
   `/api/v1/plugin/MoviePilotAppPush`；绑定用户身份取自宿主令牌，不读请求体里的用户字段。
 - 插件数据键固定为 `install_identity`（install_id / install_secret）与 `bound_devices`
   （device_id / push_token / name / user_id / user_name / notify_enabled / status 等）。
+- 历史消息回执：插件用 `POST <内置中转地址>/v1/messages/status/` 批量查送达状态，
+  Header 与推送一致（`Authorization: Bearer <install_secret>` + `X-Install-Id`），
+  请求体 `{install_id, ids: [...]}`（≤50 个），响应 `{code, items: {"<msg_id>": {status, label, level, ...}}}`。
+  网关按 `install_id` 过滤，**只能查到自己发的消息**，别人的 msg_id 一律不返回；插件不得在页面/日志里
+  输出 install_secret。插件侧缓存键为 `push_receipts`（msg_id → status/label/at，只留最近 60 条）。
 - 配置字段固定为 `enabled`、`channel`、`apikey`、`token`、`appkey`、`mastersecret`、`appid`、
   `project_id`、`service_account_json`、`huawei_category`、`msgtypes`、`testtitle`、`testtext`、`onlyonce`。
 - 配置页只渲染四项：`enabled`、`msgtypes`、`testtitle`、`testtext`。Push Key 已移除（从未生效）；
